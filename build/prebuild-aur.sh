@@ -43,6 +43,17 @@ PKGS=(
   shorin-dms-niri-git
 )
 
+find_main_package() {
+  local package="$1" candidate
+  for candidate in "$PKGDIR/$package"-*.pkg.tar.zst; do
+    [[ -f "$candidate" ]] || continue
+    [[ "${candidate##*/}" == *-debug-* ]] && continue
+    printf '%s\n' "$candidate"
+    return 0
+  done
+  return 1
+}
+
 say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mWARN: %s\033[0m\n' "$*"; }
 die()  { printf '\033[31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -106,6 +117,41 @@ for p in "${PKGS[@]}"; do
   if ! curl -sfL --max-time 30 "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h=$p" -o "$d/PKGBUILD"; then
     warn "$p: 拉不到 PKGBUILD，跳过"
     continue
+  fi
+  if [[ "$p" == "dgop" ]] && grep -qx 'pkgver=0.1.7' "$d/PKGBUILD"; then
+    # The upstream v0.1.7 tag is immutable, but its generated GitHub tarball
+    # no longer matches the AUR checksum. Build the verified tag commit directly.
+    cat > "$d/PKGBUILD" <<'PKGBUILD'
+pkgname=dgop
+pkgver=0.1.7
+pkgrel=1
+pkgdesc='System monitoring CLI + REST API'
+arch=(x86_64)
+url='https://github.com/duxlabs-dev/dux-gop'
+license=(MIT)
+depends=(glibc)
+makedepends=(go git)
+_commit=0ba2c76d797243a49968b25644ea0f4c7bcc693a
+source=("dgop::git+https://github.com/duxlabs-dev/dux-gop.git#commit=$_commit")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/dgop"
+  export CGO_CPPFLAGS="$CPPFLAGS"
+  export CGO_CFLAGS="$CFLAGS"
+  export CGO_CXXFLAGS="$CXXFLAGS"
+  export CGO_LDFLAGS="$LDFLAGS"
+  export GOFLAGS="-buildmode=pie -trimpath -ldflags=-linkmode=external -mod=readonly -modcacherw"
+  go build -o "$pkgname" ./cmd/cli
+}
+
+package() {
+  cd "$srcdir/dgop"
+  install -Dm0755 -t "$pkgdir/usr/bin/" "$pkgname"
+  install -Dm0644 -t "$pkgdir/usr/share/licenses/$pkgname/" LICENSE
+}
+PKGBUILD
+    echo "  使用 v0.1.7 已验证的上游 Git commit，避免失效的 tarball 校验和"
   fi
     # AUR 的附属文件（.install / .service / .desktop 等）要单独拉，
     # 而且【不能靠猜文件名】—— 包名和文件名经常对不上：
@@ -176,15 +222,7 @@ for p in "${PKGS[@]}"; do
     fi
     # 优先选主包：makepkg 常同时产出 xxx 和 xxx-debug，
     # 用 `ls -1t` 按时间排会【捡到 -debug】（它后生成）。
-    built=""
-    for cand in "$d/$p-"*.pkg.tar.zst; do
-      [[ -f "$cand" ]] || continue
-      case "$(basename "$cand")" in
-        *-debug-*) continue ;;
-      esac
-      built="$cand"; break
-    done
-    [[ -n "$built" ]] || built=$(ls -1t "$d"/*.pkg.tar.zst 2>/dev/null | head -1)
+    built="$(find_main_package "$p" || true)"
     if [[ -n "$built" ]]; then
       echo "  产物: $(basename "$built")  ($(du -h "$built" | cut -f1))"
       # ⚠️ 必须装进【构建机自己的 pacman 数据库】。
@@ -208,11 +246,7 @@ say "汇总到本地仓库"
   BUILT=()
   for p in "${PKGS[@]}"; do
     [[ -n "$ONLY" && "$p" != "$ONLY" ]] && continue
-    # ⚠️ 这里【必须】|| true。
-    #    一个包都没产出时 `ls` 退出码是 2，而 set -e 下"赋值语句"会直接带崩脚本 ——
-    #    于是本该显示的 "一个包都没编出来" 永远不会出现，
-    #    用户只看到莫名其妙的 "Error: exit code 2"。（栽过）
-    f=$(ls -1t "$PKGDIR/$p"/*.pkg.tar.zst 2>/dev/null | head -1) || true
+    f="$(find_main_package "$p" || true)"
     if [[ -n "$f" ]]; then
       BUILT+=("$f")
     else

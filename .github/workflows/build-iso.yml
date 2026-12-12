@@ -368,6 +368,47 @@ jobs:
           echo "条目数: $(bsdtar -tf "$iso" | wc -l)"
           isoinfo -d -i "$iso" 2>/dev/null | grep -i "volume id" || true
 
+      # ⚠️⚠️ 这一步是【读真正的产物】，不是看配置 —— 栽了三轮才加上的。
+      #
+      #   之前每次都是"我以为钩子装上了"，结果 ISO 里根本没有。
+      #   现在直接从 ISO 里把 initramfs 抠出来，用 lsinitcpio 把
+      #   里面的 run_hook 文件列出来，一个一个核对。
+      #
+      #   少了 archiso 钩子的 initramfs，开机的表现是：
+      #       :: running hook [memdisk]
+      #       :: running hook [on real root]      ← 从 memdisk 之后直接断掉
+      #       mount: "/sysroot": wrong fs type, bad option, bad superblock on ,
+      #       ERROR: Failed to mount "" on real root
+      #   挂载源是【空的】，因为压根没有钩子去解析 archisosearchuuid=。
+      - name: 校验 initramfs 里的 archiso 钩子
+        shell: bash
+        run: |
+          iso=$(ls -1 "$OUT_DIR"/archlinux-shorin-*.iso | head -1)
+          tmp=$(mktemp -d)
+          bad=0
+          # initramfs 是 cpio（可能带压缩），bsdtar 能直接列 —— 不依赖 lsinitcpio
+          for initrd in $(bsdtar -tf "$iso" | grep -E '^boot/.*/initramfs.*\.img$' | sort); do
+            echo "::group::$initrd"
+            bsdtar -xOf "$iso" "$initrd" > "$tmp/initrd.img"
+            if bsdtar -tf "$tmp/initrd.img" 2>/dev/null | grep -qE '(^|/)install/archiso$'; then
+              echo "  ok    $initrd 里有 archiso 钩子"
+            else
+              echo "  FAIL  $initrd 里【没有】archiso 钩子"
+              echo "        → 钩子文件由 mkinitcpio-archiso 包提供，没装就没有"
+              echo "        → 没有它就不会去挂 airootfs.sfs，开机报 Failed to start Switch Root"
+              echo "  实际内容里的 install/ 条目："
+              bsdtar -tf "$tmp/initrd.img" 2>/dev/null | grep -E 'install/' | head -20 | sed 's/^/        /'
+              bad=1
+            fi
+            echo "::endgroup::"
+          done
+          rm -rf "$tmp"
+          if [ "$bad" = "1" ]; then
+            echo "::error::initramfs 缺少 archiso 钩子 —— 这个 ISO 开机必然失败，别下载"
+            exit 1
+          fi
+          echo "全部 initramfs 都带 archiso 钩子 ✅"
+
       - name: 上传 ISO
         uses: actions/upload-artifact@v4
         with:

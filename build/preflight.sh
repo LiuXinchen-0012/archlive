@@ -21,7 +21,12 @@ warn() { printf '  \033[33mWARN\033[0m    %s\n' "$*"; FAIL=1; }
 # note = 提示性告警，【不】置 FAIL。
 # warn() 会让整个 preflight 返回非 0，CI 就此中断 —— 只有真正该拦下来的
 # 问题才用 warn/bad，纯信息性的（"这会导致什么后果"）用 note。
-note() { printf '  \033[33mWARN\033[0m    %s\n' "$*"; }
+# ⚠️ 标签是 NOTE 不是 WARN —— 两者行为完全不同：
+#    WARN(warn()) 会置 FAIL=1、让整个 preflight 返回非 0，CI 就此中断；
+#    NOTE(note()) 只提示，不阻断。
+#    早先这两个都用同一个 "WARN" 标签，日志看着像失败、其实不是 ——
+#    现在标签分开，一眼能分出"这个会不会挂"。
+note() { printf '  \033[36mNOTE\033[0m    %s\n' "$*"; }
 bad()  { printf '  \033[31mFAIL\033[0m    %s\n' "$*"; FAIL=1; }
 head_() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
@@ -30,18 +35,32 @@ head_() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 #   - 1b / 1c / 9d 都要拿它当基准，只在第 1 节里下的话，--fast 模式会全盘误报
 #   - 以前这里是 `[[ "$db" == multilib ]] && continue`，CI 里 multilib.db 根本没下过，
 #     任何 multilib 包都会被当成"不存在"。三个库都要下。
-fetch_repo_dbs() {
-  for db in core extra multilib; do
-    if [[ ! -s "$TMP/$db.db" ]]; then
-      if ! curl -sfL --max-time 120 "$MIRROR/$db/os/x86_64/$db.db" -o "$TMP/$db.db"; then
-        echo "  WARN    $db.db 拉取失败，相关校验会不准" >&2
+  # 拉不到不是致命（1b/1c 会自己降级），但【只试一个源】是致命的 ——
+  # 那个源一挂，整个构建就死在美国 runner 上（run #36 栽的就是这类事）。
+  # 所以这里【按顺序试多个源】，第一个成的就算数。
+  DB_MIRRORS=(
+    "$MIRROR"
+    "https://geo.mirror.pkgbuild.com/archlinux"
+    "https://mirror.rackspace.com/archlinux"
+    "https://ftp.jaist.ac.jp/pub/archlinux"
+  )
+  fetch_repo_dbs() {
+    local db m
+    for db in core extra multilib; do
+      [[ -s "$TMP/$db.db" ]] && continue
+      for m in "${DB_MIRRORS[@]}"; do
+        if curl -sfL --max-time 120 "$m/$db/os/x86_64/$db.db" -o "$TMP/$db.db"; then
+          break
+        fi
+        rm -f "$TMP/$db.db"
+      done
+      if [[ ! -s "$TMP/$db.db" ]]; then
+        echo "  WARN    $db.db 拉取失败，相关校验会不准（已跳过该判定，不是包名写错）" >&2
         rm -f "$TMP/$db.db"
       fi
-    fi
-  done
-}
-fetch_repo_dbs
-
+    done
+  }
+  fetch_repo_dbs
 # ---------- 1. 包名 ----------
 # ---------- 0. 重复的 profile 副本 ----------
 # 有一次在【仓库目录内部】解压了打包好的 tar.gz，于是多套了一层 archlive/，
@@ -220,6 +239,14 @@ if not pkgs:
 
 missing = [p for p in pkgs if p not in have]
 print(f'  解析出 {len(pkgs)} 个构建依赖，官方仓库共 {len(have)} 个包')
+if not have:
+    # ⚠️ DB 没拉到 = 网络问题，【不是】"包名写错了"。
+    #    这时候把几十个包全报成"不存在"是【误报】，比不检查还糟 ——
+    #    误报会让人去改本来正确的包名，把代码改坏。
+    #    所以这里只提示并跳过判定。
+    print('  WARN    官方仓库 DB 没拉到（core/extra/multilib）→ 跳过"包名是否存在"判定')
+    print('          → 这是网络/镜像问题，不是包名写错；重跑或换镜像即可')
+    sys.exit(0)
 if missing:
     print('  FAIL    官方仓库里【不存在】: ' + ', '.join(missing))
     print('          → 官方仓库没有的包必须从 AUR 编译（prebuild-aur.sh）；')
@@ -327,6 +354,13 @@ unknown = sorted(p for p in found if p not in have and p not in PROVIDED)
 hard    = [p for p in unknown if p not in removal]
 soft    = [p for p in unknown if p in removal]
 
+if not have:
+    # 同 1b：DB 没拉到时，"未知包"判定【不可信】。
+    # 在这种状态下报几百个"未知包"是误报，会诱导人去改本来正确的包名。
+    print(f'  扫描到 {len(found)} 个包名；官方仓库 DB 没拉到 → 跳过"未知包"判定')
+    print('  WARN    这是网络/镜像问题，不是包名写错；重跑或换镜像即可')
+    sys.exit(0)
+
 print(f'  扫描到 {len(found)} 个包名；官方仓库 {len(have)} 个，[build] 源另有 {len(PROVIDED - {"calamares"})} 个')
 print('  [build] 源提供: ' + ', '.join(sorted(PROVIDED)))
 
@@ -412,8 +446,15 @@ probe_all() {
       ok "$code  $url"
     else
       # 单个源挂掉是常态 —— pacman 会自动 fallback 到下一个。
-      # 只有【全部】源都不可用才是真的阻塞。所以这里只 WARN。
-      warn "$code  $url  (探测: $probe/$db)"
+      # 只有【全部】源都不可用才是真的阻塞。
+      #
+      # ⚠️⚠️ 这里【必须用 note 而不是 warn】——
+      #    warn() 会置 FAIL=1，整个 preflight 返回非 0，CI 就此中断。
+      #    栽过：run #36（2026-12-12）在「静态自检（编译前）」就死了，
+      #    因为 CI 跑在美国 runner 上，use-mirror.sh official 换过去的
+      #    archlinuxcn 列表【全是国内源】，从美国探测必然失败。
+      #    → 那次失败跟代码无关，是位置决定的；但因为用了 warn 就真的挂了。
+      note "$code  $url  (探测: $probe/$db)"
       PROBE_FAIL=$((PROBE_FAIL + 1))
     fi
     PROBE_TOTAL=$((PROBE_TOTAL + 1))
@@ -432,10 +473,34 @@ if [[ $PROBE_TOTAL -gt 0 && $PROBE_FAIL -ge $PROBE_TOTAL ]]; then
   bad "全部 $PROBE_TOTAL 个镜像都不可用 —— pacman 同步会直接失败"
   bad "  换一个镜像源，或稍后重试（镜像偶尔会限流/维护）"
 elif [[ $PROBE_FAIL -gt 0 ]]; then
-  warn "有 $((PROBE_FAIL + 0))/$PROBE_TOTAL 个源不可用，但还有能用的 —— pacman 会自动 fallback"
+  note "有 $((PROBE_FAIL + 0))/$PROBE_TOTAL 个源不可用，但还有能用的 —— pacman 会自动 fallback"
 else
   ok "全部 $PROBE_TOTAL 个镜像源可用"
 fi
+
+# ---------- 2b. 镜像检查的失败语义自检（防复发）----------
+# 上一条注释说"这里只 WARN"，但 warn() 自己是致命的 —— 语义和实现对不上，
+# 这就是 run #36 挂掉的方式。所以这里【直接测真实代码路径】：
+#   造一个必然连不上的源（127.0.0.1:1，不依赖外网），
+#   跑真的 probe_all，断言"探测失败被记下了"但"没有把 FAIL 置起来"。
+# 以后谁把 note 改回 warn、或把 FAIL 逻辑动坏，这里立刻就红。
+head_ "2b. 镜像检查的失败语义自检"
+_MT="$TMP/mirror-selftest.list"
+cat > "$_MT" <<'SELFTEST'
+Server = http://127.0.0.1:1/archlinux/$repo/os/$arch
+SELFTEST
+_PROBE_FAIL_BEFORE=$PROBE_FAIL
+_PROBE_TOTAL_BEFORE=$PROBE_TOTAL
+_FAIL_BEFORE=$FAIL
+probe_all "$_MT" > /dev/null 2>&1
+if [[ $PROBE_FAIL -gt $_PROBE_FAIL_BEFORE && $FAIL -eq $_FAIL_BEFORE ]]; then
+  ok "单个源不可达只记 WARN、不阻断构建（note 而非 warn）"
+else
+  bad "单个源不可达却阻断了构建 —— 镜像检查用了 warn()，FAIL 被置起来了"
+  bad "  → 换源位置（中国源 vs 美国 runner）一变就 flaky，必须降级成 note"
+  FAIL=1
+fi
+rm -f "$_MT"
 
 # ---------- 3. shell 语法 ----------
 
@@ -658,6 +723,15 @@ fi
 if [[ $FAST -eq 0 ]]; then   # 依赖已编译产物，--fast 模式跳过
 head_ "9. 本地 [build] 仓库（自编译 Calamares）"
 BUILD_REPO="$PROFILE_DIR/airootfs/etc/pacman.d/build-repo"
+has_main_package() {
+  local candidate
+  for candidate in "$1"-*.pkg.tar.zst; do
+    [[ -f "$candidate" ]] || continue
+    [[ "${candidate##*/}" == *-debug-* ]] && continue
+    return 0
+  done
+  return 1
+}
 if [[ ! -d "$BUILD_REPO" ]]; then
   warn "build-repo/ 不存在 —— 源 profile 正常，CI 构建期会由 prebuild-aur.sh 生成"
   grep -q '^PKGS=(' build/prebuild-aur.sh 2>/dev/null \
@@ -687,7 +761,7 @@ if [[ -d "$BUILD_REPO" ]]; then
   fi
   # 预编译的 AUR 包（SHORIN_MODE=full 时需要）
   for p in dsearch-bin dgop xwayland-satellite shorin-dms-niri-git; do
-    if compgen -G "$BUILD_REPO/$p-*.pkg.tar.zst" > /dev/null; then
+    if has_main_package "$BUILD_REPO/$p"; then
       ok "预编译 AUR 包: $p"
     else
       warn "未预编译 $p —— SHORIN_MODE=full 时装机需要它"
@@ -732,7 +806,7 @@ else
   GITHUB_WHY="${GITHUB_WHY}TPClash 未内置(装机时现下); "
 fi
 for p in dgop dsearch-bin xwayland-satellite shorin-dms-niri-git; do
-  if compgen -G "$PROFILE_DIR/airootfs/etc/pacman.d/build-repo/$p-*.pkg.tar.zst" > /dev/null; then
+  if has_main_package "$PROFILE_DIR/airootfs/etc/pacman.d/build-repo/$p"; then
     ok "AUR 包已预编译: $p"
   else
     GITHUB_FREE=0
@@ -993,7 +1067,13 @@ if [[ -f "$PROFILE_DIR/pacman.conf" ]]; then
   while IFS= read -r m; do [[ -n "$m" ]] && MISSML+=("$m"); done < <(
     grep -oE '^[[:space:]]*Include[[:space:]]*=[[:space:]]*/[^[:space:]]+' "$PROFILE_DIR/pacman.conf" \
     | sed -E 's/.*=[[:space:]]*//' | while read -r f; do
-        [[ -f "$f" ]] || echo "$f"
+        # ⚠️ 这个 pacman.conf 是给【chroot 里的 pacman】用的，
+        #    里面的 /etc/xxx 指的是 chroot 里的路径 → 必须映射到
+        #    profile 的 airootfs/etc/xxx 去查。
+        #    之前查的是【宿主机】的 /etc/... —— CI 容器（archlinux:latest）
+        #    自带 /etc/pacman.d/mirrorlist，于是这个检查【因为错误的原因而通过】，
+        #    验证的根本不是它该验证的那份文件。
+        [[ -f "$PROFILE_DIR/airootfs${f}" ]] || echo "$f"
       done)
   if [[ ${#MISSML[@]} -gt 0 ]]; then
     bad "pacman.conf 里 Include 指向不存在的文件: ${MISSML[*]}"

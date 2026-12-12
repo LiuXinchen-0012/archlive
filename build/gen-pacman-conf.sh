@@ -66,15 +66,44 @@ Include = /etc/pacman.d/mirrorlist
 Include = /etc/pacman.d/mirrorlist
 CONF
 
-  if [[ -f /etc/pacman.d/mirrorlist.archlinuxcn ]]; then
+  # ⚠️⚠️ 这里查的必须是【profile 里】的那份，不是宿主机的 /etc ——
+  #    因为这个 pacman.conf 是给【chroot 里的 pacman】用的，
+  #    里面的 Include = /etc/pacman.d/xxx 指的是 chroot 里的路径，
+  #    也就是 profile 的 airootfs/etc/pacman.d/xxx。
+  #
+  #    之前查的是宿主机的 /etc/pacman.d/mirrorlist.archlinuxcn：
+  #      · CI 容器（archlinux:latest）没有这个文件 → 误判成"没有"，
+  #        于是 [archlinuxcn] 被省略 —— 【碰巧】保护了构建
+  #        （美国 runner 连不上国内 archlinuxcn 源）；
+  #      · 换个环境（比如本地装了 archlinuxcn）就变成"有"，
+  #        于是写了 Include = /etc/pacman.d/mirrorlist.archlinuxcn，
+  #        而 CI 容器里那文件并不存在 → pacman 直接中断：
+  #            error: config file ... could not be read
+  #            error: no usable package repositories configured.
+  #    靠巧合在保护，不是靠设计 —— 现在改成查 profile 里那份，
+  #    而且还得【探一下可达性】：文件在不代表当前环境连得上。
+  _MLCN_P="$PROFILE_DIR/airootfs/etc/pacman.d/mirrorlist.archlinuxcn"
+  _MLCN_OK=0
+  if [[ -f "$_MLCN_P" ]]; then
+    _u=$(grep -E '^[[:space:]]*Server[[:space:]]*=' "$_MLCN_P" | head -1 | sed -E 's/.*=[[:space:]]*//')
+    _u="${_u/\$arch/x86_64}"
+    if [[ -n "$_u" ]] && curl -sf -o /dev/null --max-time 12 "${_u}/archlinuxcn.db" 2>/dev/null; then
+      _MLCN_OK=1
+    fi
+  fi
+  if [[ "$_MLCN_OK" == "1" ]]; then
     cat <<'CONF'
 
 [archlinuxcn]
 Include = /etc/pacman.d/mirrorlist.archlinuxcn
 CONF
-    echo "  （检测到 mirrorlist.archlinuxcn，已加入国内源）"
+    echo "  （profile 里且可达的 mirrorlist.archlinuxcn，已加入国内源）"
+  elif [[ -f "$_MLCN_P" ]]; then
+    echo "  （profile 里有 mirrorlist.archlinuxcn，但【当前环境连不上】→ 跳过国内源）"
+    echo "     原因：Include 指向的文件连不上时 pacman 会直接中断整个配置解析。"
+    echo "     这不是配置错，是位置决定的（CI 在境外 runner 上）。"
   else
-    echo "  （没有 mirrorlist.archlinuxcn，跳过国内源）"
+    echo "  （profile 里没有 mirrorlist.archlinuxcn，跳过国内源）"
   fi
 
   # 自编译的 Calamares 和预编译的 AUR 包都在这儿。

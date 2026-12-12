@@ -82,6 +82,11 @@ case "$MODE" in
       pick_cn_cn; } > "$MLCN"
     ;;
   official)
+    # ⚠️ 这里换过去的 archlinuxcn 列表【还是国内源】（archlinuxcn 没有西方镜像）。
+    #    CI runner 在美国 → 探测必然失败、pacman 同步也必然拉不动。
+    #    所以 gen-pacman-conf.sh 会探可达性，探不到就不写 [archlinuxcn] 段。
+    #    （写上去更糟：pacman 读不到 Include 指向的文件会【中断整个配置解析】，
+    #      连累 [core]/[extra]，最后报 no usable package repositories configured.）
     header="## 官方/西方镜像源 —— 用于 CI 构建机（美国等）"
     { echo "$header"; echo
       pick_official; } > "$ML"
