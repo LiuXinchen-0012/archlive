@@ -44,8 +44,8 @@ PKGS=(
 )
 
 find_main_package() {
-  local package="$1" candidate
-  for candidate in "$PKGDIR/$package"-*.pkg.tar.zst; do
+  local package_prefix="$1" candidate
+  for candidate in "$package_prefix"-*.pkg.tar.zst; do
     [[ -f "$candidate" ]] || continue
     [[ "${candidate##*/}" == *-debug-* ]] && continue
     printf '%s\n' "$candidate"
@@ -222,7 +222,7 @@ PKGBUILD
     fi
     # 优先选主包：makepkg 常同时产出 xxx 和 xxx-debug，
     # 用 `ls -1t` 按时间排会【捡到 -debug】（它后生成）。
-    built="$(find_main_package "$p" || true)"
+    built="$(find_main_package "$d/$p" || true)"
     if [[ -n "$built" ]]; then
       echo "  产物: $(basename "$built")  ($(du -h "$built" | cut -f1))"
       # ⚠️ 必须装进【构建机自己的 pacman 数据库】。
@@ -246,7 +246,7 @@ say "汇总到本地仓库"
   BUILT=()
   for p in "${PKGS[@]}"; do
     [[ -n "$ONLY" && "$p" != "$ONLY" ]] && continue
-    f="$(find_main_package "$p" || true)"
+    f="$(find_main_package "$PKGDIR/$p/$p" || true)"
     if [[ -n "$f" ]]; then
       BUILT+=("$f")
     else
